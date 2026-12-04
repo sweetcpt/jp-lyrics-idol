@@ -8,4 +8,4 @@
 npx skills add sweetcpt/jp-lyrics-idol
 ```
 
-或下载 Release / 本地目录 `japanese-lyrics-translator/` 放入 Agent 的 skills 目录。
+或下载 Release / 本地目录 `jp-lyrics-idol/` 放入 Agent 的 skills 目录。

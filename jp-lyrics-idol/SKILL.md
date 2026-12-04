@@ -1,5 +1,5 @@
 ---
-name: japanese-lyrics-translator
+name: jp-lyrics-idol
 description: >-
   Translate Japanese idol, underground idol, and J-pop lyrics into natural,
   concise, expressive Chinese. Supports pasted lyrics, .txt/.lrc files,

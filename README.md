@@ -1,6 +1,6 @@
 # jp-lyrics-idol
 
-日本偶像（地下偶像、地上偶像）及 J-pop 歌曲日译中 Agent Skill（`v0.2`）。
+日本偶像（地下偶像、地上偶像）及 J-pop 歌曲日译中 Agent Skill（`v0.3`）。
 
 ## 安装
 

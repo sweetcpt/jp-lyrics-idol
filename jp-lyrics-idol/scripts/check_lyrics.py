@@ -423,6 +423,10 @@ def run_check(
         if jp_text:
             check_parentheses(jp_text, zh_text, ref, errors)
             check_symbols(jp_text, zh_text, ref, errors, warns, punct_check)
+            if re.search(r"、\s*(?:可是|但是|不过|所以|然而)", zh_text):
+                warns.append(
+                    f"{ref}: 中文句中疑似照搬日文顿号「、」（转折/因果前请用逗号）-> {zh_text}"
+                )
 
             jp_len = effective_char_len(jp_text)
             zh_len = effective_char_len(zh_text)

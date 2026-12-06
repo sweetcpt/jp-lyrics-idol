@@ -1,6 +1,6 @@
 # jp-lyrics-idol
 
-日本偶像（地下偶像、地上偶像）及 J-pop 歌词日译中 Agent Skill（`v0.7.1`），遵循 [Agent Skills](https://agentskills.io/) 开放规范：**元数据管触发、正文管流程、细节与脚本外置按需加载**。
+日本偶像（地下偶像、地上偶像）及 J-pop 歌词日译中 Agent Skill（`v0.8.2`），遵循 [Agent Skills](https://agentskills.io/) 开放规范：**元数据管触发、正文管流程、细节与脚本外置按需加载**。
 
 ## 核心能力
 
@@ -47,9 +47,10 @@ npx skills add sweetcpt/jp-lyrics-idol
 
 ## 质检脚本用法
 
-`scripts/check_lyrics.py` 可对翻译结果执行机械质检（双语 1:1 行对齐、`.lrc` 时间戳一致性、非预期假名残留、括号吐槽漏译及散文化膨胀检查）：
+`scripts/check_lyrics.py` 可对翻译结果执行机械质检与符号对齐（双语 1:1 行对齐、`.lrc` 时间戳一致性、非预期假名残留、括号吐槽漏译、装饰符号/标点样式对齐及散文化膨胀检查）：
 
 ```bash
 python jp-lyrics-idol/scripts/check_lyrics.py output.txt --mode bilingual
+python jp-lyrics-idol/scripts/check_lyrics.py output.txt --mode bilingual --fix-symbols --in-place
 python jp-lyrics-idol/scripts/check_lyrics.py output.lrc --source source.lrc --mode lrc --strict
 ```

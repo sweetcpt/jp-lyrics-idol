@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """
-Deterministic quality checker for jp-lyrics-idol translations (zero third-party dependencies).
+Deterministic quality checker & symbol aligner for jp-lyrics-idol translations
+(zero third-party dependencies).
 
 Checks:
 1. Strict 1:1 line alignment in bilingual mode (and optional comparison against --source).
 2. Exact .lrc timestamp sequence match (including multi-timestamp lines).
 3. Unexpected hiragana/katakana residue in Chinese lines (with whitelist for common Call/MIX & onomatopoeia).
 4. Missing translation of Japanese parenthetical meta-remarks (e.g., （嘘）, （笑）) and disallowed explanatory parentheses added inside Chinese lines.
-5. Prose-bloat warning when Chinese line length exceeds 1.35x Japanese line length.
+5. Symbol alignment between Japanese and Chinese lines:
+   - Decorative/mood symbols (♡ ♥ ☆ ★ ♪ ♫) must be preserved.
+   - Quote styles (「」 / 『』) and structural parentheses style (（） vs ()) should match JP.
+   - Trailing punctuation / combo marks (!, ！, ?, ？, !?, ！？, !!, ！！, …, ..., 〜, ~) should match JP.
+6. Prose-bloat warning when Chinese line length exceeds 1.35x Japanese line length.
+
+Optional auto-fix:
+  --fix-symbols [--in-place | --out <path>]
+  Aligns quote styles, trailing punctuation/combo marks, and missing trailing decorative symbols
+  in Chinese lines to match their paired Japanese lines, then automatically re-runs the full check.
 
 Exit codes:
   0: No ERRORs (may contain WARNs unless --strict is set).
@@ -17,6 +27,7 @@ Exit codes:
 import argparse
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -28,8 +39,13 @@ SECTION_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 KANA_RUN_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FFー]+")
-JP_CHAR_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 PAREN_CONTENT_RE = re.compile(r"[（(]([^（）()]+)[）)]")
+INLINE_RUBY_RE = re.compile(r"([\u4E00-\u9FFF])[（(][\u3040-\u30FFa-zA-Z]+[）)]")
+
+# Decorative symbols that must stay consistent between JP and ZH
+DECOR_SYMBOLS = ("♡", "♥", "☆", "★", "♪", "♫")
+TRAILING_PUNCT_RE = re.compile(r"([!！?？…\.。〜~♡♥☆★♪♫]+)$")
+TRAILING_STRONG_PUNCT_RE = re.compile(r"([!！?？…\.〜~]+)$")
 
 # Japanese parenthetical sarcasm / twist remarks that MUST be translated
 JP_TWIST_REMARKS = {
@@ -39,19 +55,15 @@ JP_TWIST_REMARKS = {
 
 # Whitelist of common Call/MIX, stage chants, and intentional kana kept in Chinese lines
 DEFAULT_KANA_WHITELIST = {
-    # Standard MIX / Calls
     "うりゃおい", "うりゃ", "おい", "オイ", "ハイ", "はい", "フー", "ふー", "フッフー", "ふわふわ",
     "タイガー", "ファイヤー", "サイバー", "ファイバー", "ダイバー", "バイバー", "ジャージャー",
-    "虎", "火", "人造", "繊維", "海女", "振動", "化繊", "飛", "除去",
     "チャペ", "アペ", "カラ", "キナ", "ララ", "トゥスケ", "ミョーホントゥスケ", "ウィスペ", "ケスィ", "スィスゥパ",
     "オレモー", "おれもー", "オーイング", "ガチ恋", "せーの", "せーのっ", "ハイハイ", "はいはい",
     "イェッタイガー", "イエッタイガー", "ワオ部",
-    # Common musical / vocal syllables or retained hooks
     "ららら", "ラララ", "るるる", "ルルル", "ぱっぱ", "パッパ", "らんらん", "ランラン",
     "の", "っ", "ー", "〜", "・",
 }
 
-# Known stage/track cue words inside parentheses (not twist remarks)
 STAGE_CUE_KEYWORDS = {
     "全員", "all", "chorus", "solo", "rap", "セリフ", "間奏", "合いの手", "コーラス", "ユニゾン",
     "2x", "x2", "repeat",
@@ -79,8 +91,7 @@ def is_section_or_meta(line: str) -> bool:
 
 
 def effective_char_len(text: str) -> int:
-    # Remove whitespace and common punctuation for fairer length comparison
-    cleaned = re.sub(r"[\s\u3000.,!?。，！？、・「」『』（）()\[\]…—\-~～♪♡☆]", "", text)
+    cleaned = re.sub(r"[\s\u3000.,!?。，！？、・「」『』（）()\[\]…—\-~～♪♫♡♥☆★]", "", text)
     return len(cleaned)
 
 
@@ -90,7 +101,6 @@ def check_kana_residue(zh_text: str, whitelist: set) -> List[str]:
         token = m.group(0)
         if token in whitelist:
             continue
-        # Allow pure prolonged sound mark or single punctuation-like kana if whitelisted
         if set(token) <= {"ー", "・"}:
             continue
         found.append(token)
@@ -106,36 +116,24 @@ def has_twist_remark(jp_text: str) -> List[str]:
     return hits
 
 
-def is_ruby_paren(jp_text: str) -> bool:
-    """Detect inline furigana/ateji like 情熱(ジブン) or 物語(ストーリー)."""
-    return bool(re.search(r"[\u4E00-\u9FFF][（(][\u3040-\u30FFa-zA-Z]+[）)]", jp_text))
-
-
-def check_parentheses(jp_text: str, zh_text: str, line_ref: str, errors: List[str], warns: List[str]) -> None:
+def check_parentheses(jp_text: str, zh_text: str, line_ref: str, errors: List[str]) -> None:
     twists = has_twist_remark(jp_text)
     zh_parens = PAREN_CONTENT_RE.findall(zh_text)
     jp_parens = PAREN_CONTENT_RE.findall(jp_text)
 
-    # 1. Check missing translation of twist remarks like （嘘）, （笑）
     for tw in twists:
         if not zh_parens:
             errors.append(
                 f"{line_ref}: 原文含括号吐槽「（{tw}）」，但中文行未保留括号或疑似漏译 -> {zh_text}"
             )
         else:
-            # Check if untranslated Japanese twist leaked directly
             for zp in zh_parens:
                 if zp.strip() in {"嘘", "うそ", "ウソ", "わら"}:
-                    errors.append(
-                        f"{line_ref}: 括号吐槽「（{zp}）」未译为中文 -> {zh_text}"
-                    )
+                    errors.append(f"{line_ref}: 括号吐槽「（{zp}）」未译为中文 -> {zh_text}")
 
-    # 2. Check disallowed explanatory parentheses added inside Chinese line
-    # If JP has no parentheses (or only inline ruby like 情熱(ジブン)), ZH should not introduce parentheses
     non_ruby_jp_parens = []
     if jp_parens:
-        # Remove inline ruby occurrences before counting structural parentheses
-        without_ruby = re.sub(r"([\u4E00-\u9FFF])[（(][\u3040-\u30FFa-zA-Z]+[）)]", r"\1", jp_text)
+        without_ruby = INLINE_RUBY_RE.sub(r"\1", jp_text)
         non_ruby_jp_parens = [
             p for p in PAREN_CONTENT_RE.findall(without_ruby)
             if p.strip().lower() not in STAGE_CUE_KEYWORDS
@@ -147,31 +145,125 @@ def check_parentheses(jp_text: str, zh_text: str, line_ref: str, errors: List[st
         )
 
 
+def extract_trailing_strong_punct(text: str) -> str:
+    """Extract trailing !/?/.../~ marks ignoring trailing decorative symbols or closing quotes."""
+    core = text.rstrip("」』”\"）)♡♥☆★♪♫ ")
+    m = TRAILING_STRONG_PUNCT_RE.search(core)
+    return m.group(1) if m else ""
+
+
+def check_symbols(jp_text: str, zh_text: str, line_ref: str, errors: List[str], warns: List[str]) -> None:
+    # 1. Decorative symbols (♡ ♥ ☆ ★ ♪ ♫)
+    jp_decor = Counter(ch for ch in jp_text if ch in DECOR_SYMBOLS)
+    zh_decor = Counter(ch for ch in zh_text if ch in DECOR_SYMBOLS)
+    if jp_decor != zh_decor:
+        errors.append(
+            f"{line_ref}: 装饰符号不一致（原文 {dict(jp_decor)} vs 中文 {dict(zh_decor)}）-> {zh_text}"
+        )
+
+    # 2. Quote styles (「」 / 『』)
+    for open_q, close_q in [("「", "」"), ("『", "』")]:
+        jp_cnt = jp_text.count(open_q)
+        zh_cnt = zh_text.count(open_q)
+        if jp_cnt > 0 and zh_cnt != jp_cnt:
+            errors.append(
+                f"{line_ref}: 引号形态未与原文对齐（原文含 {jp_cnt} 处 {open_q}{close_q}，中文含 {zh_cnt} 处）-> {zh_text}"
+            )
+
+    # 3. Trailing strong punctuation / combo marks (!, ！, ?, ？, !?, ！？, ..., …, ~, 〜)
+    jp_end = extract_trailing_strong_punct(jp_text)
+    zh_end = extract_trailing_strong_punct(zh_text)
+    if jp_end != zh_end:
+        errors.append(
+            f"{line_ref}: 句末符号未与原文对齐（原文「{jp_end or '无'}」vs 中文「{zh_end or '无'}」）-> {zh_text}"
+        )
+
+    # 4. Parentheses full-width vs half-width check (excluding inline ruby)
+    jp_no_ruby = INLINE_RUBY_RE.sub(r"\1", jp_text)
+    jp_full_p = jp_no_ruby.count("（")
+    jp_half_p = jp_no_ruby.count("(")
+    zh_full_p = zh_text.count("（")
+    zh_half_p = zh_text.count("(")
+    if (jp_full_p > 0 or jp_half_p > 0) and (zh_full_p + zh_half_p == jp_full_p + jp_half_p):
+        if jp_full_p != zh_full_p or jp_half_p != zh_half_p:
+            warns.append(
+                f"{line_ref}: 括号全半角形态与原文不同（原文 全角{jp_full_p}/半角{jp_half_p} vs 中文 全角{zh_full_p}/半角{zh_half_p}）-> {zh_text}"
+            )
+
+
+def fix_zh_symbols(jp_text: str, zh_text: str) -> Tuple[str, List[str]]:
+    """Deterministically align Chinese line symbols to match its paired Japanese line."""
+    changes = []
+    fixed = zh_text
+
+    # 1. Align quotes 「」 / 『』 if JP uses them and ZH used “” or ""
+    for open_q, close_q in [("「", "」"), ("『", "』")]:
+        if open_q in jp_text and close_q in jp_text and open_q not in fixed:
+            if "“" in fixed and "”" in fixed:
+                fixed = fixed.replace("“", open_q).replace("”", close_q)
+                changes.append(f"引号 “” -> {open_q}{close_q}")
+            elif fixed.count('"') >= 2 and fixed.count('"') % 2 == 0:
+                parts = fixed.split('"')
+                rebuilt = []
+                for idx, part in enumerate(parts):
+                    rebuilt.append(part)
+                    if idx < len(parts) - 1:
+                        rebuilt.append(open_q if idx % 2 == 0 else close_q)
+                fixed = "".join(rebuilt)
+                changes.append(f'引号 "" -> {open_q}{close_q}')
+
+    # 2. Align parentheses width when counts match (excluding inline ruby)
+    jp_no_ruby = INLINE_RUBY_RE.sub(r"\1", jp_text)
+    jp_full_p, jp_half_p = jp_no_ruby.count("（"), jp_no_ruby.count("(")
+    zh_full_p, zh_half_p = fixed.count("（"), fixed.count("(")
+    if (jp_full_p + jp_half_p) > 0 and (jp_full_p + jp_half_p) == (zh_full_p + zh_half_p):
+        if jp_full_p > 0 and jp_half_p == 0 and zh_half_p > 0:
+            fixed = fixed.replace("(", "（").replace(")", "）")
+            changes.append("括号 () -> （）")
+        elif jp_half_p > 0 and jp_full_p == 0 and zh_full_p > 0:
+            fixed = fixed.replace("（", "(").replace("）", ")")
+            changes.append("括号 （） -> ()")
+
+    # 3. Align trailing strong punctuation (!, ！, ?, ？, !?, ！？, …, ..., 〜, ~)
+    jp_end = extract_trailing_strong_punct(jp_text)
+    zh_end = extract_trailing_strong_punct(fixed)
+    if jp_end != zh_end:
+        # Preserve trailing closing quote / decorative symbols while replacing trailing strong punct
+        m_tail = re.search(r"([」』”\"）)♡♥☆★♪♫ ]*)$", fixed)
+        tail = m_tail.group(1) if m_tail else ""
+        head = fixed[: len(fixed) - len(tail)] if tail else fixed
+        head_stripped = TRAILING_STRONG_PUNCT_RE.sub("", head)
+        fixed = head_stripped + jp_end + tail
+        changes.append(f"句末符号 「{zh_end or '无'}」 -> 「{jp_end or '无'}」")
+
+    # 4. Append missing trailing decorative symbols (♡ ♥ ☆ ★ ♪ ♫)
+    for sym in DECOR_SYMBOLS:
+        diff_cnt = jp_text.count(sym) - fixed.count(sym)
+        if diff_cnt > 0:
+            # If JP ends with sym (or sym before closing quote), place at matching end
+            if fixed.endswith(("」", "』", "）", ")")):
+                fixed = fixed[:-1] + (sym * diff_cnt) + fixed[-1]
+            else:
+                fixed = fixed + (sym * diff_cnt)
+            changes.append(f"补齐装饰符 {sym * diff_cnt}")
+
+    return fixed, changes
+
+
 def parse_bilingual_blocks(lines: List[str]) -> Tuple[List[Tuple[int, str, int, str]], List[str]]:
-    """
-    Parse bilingual text format:
-      JP line
-      ZH line
-      <blank line>
-    Section tags on their own line are skipped.
-    Returns (pairs, alignment_errors).
-    """
     pairs = []
     errors = []
     n = len(lines)
     i = 0
     while i < n:
-        raw = lines[i].rstrip("\r\n")
-        s = raw.strip()
+        s = lines[i].strip()
         if not s or is_section_or_meta(s):
             i += 1
             continue
 
-        # Collect consecutive non-empty, non-section lines as a block
         block = []
         while i < n:
-            cur = lines[i].rstrip("\r\n")
-            cs = cur.strip()
+            cs = lines[i].strip()
             if not cs or is_section_or_meta(cs):
                 break
             block.append((i + 1, cs))
@@ -180,7 +272,6 @@ def parse_bilingual_blocks(lines: List[str]) -> Tuple[List[Tuple[int, str, int, 
         if len(block) == 2:
             pairs.append((block[0][0], block[0][1], block[1][0], block[1][1]))
         elif len(block) % 2 == 0:
-            # Multiple pairs jammed without blank line separation
             errors.append(
                 f"第 {block[0][0]}–{block[-1][0]} 行: 多组双语行未用空行分隔（共 {len(block)} 行连在一起）"
             )
@@ -194,12 +285,6 @@ def parse_bilingual_blocks(lines: List[str]) -> Tuple[List[Tuple[int, str, int, 
 
 
 def parse_lrc_bilingual(lines: List[str]) -> Tuple[List[Tuple[int, str, int, str]], List[str], List[str]]:
-    """
-    Parse bilingual LRC where each lyric line has [mm:ss.xx] JP followed by [mm:ss.xx] ZH
-    (with optional blank lines between pairs).
-    Also supports Chinese-only LRC if no adjacent identical timestamps exist.
-    Returns (pairs, timestamps_seq, errors).
-    """
     errors = []
     lyric_entries = []
     for idx, raw in enumerate(lines, 1):
@@ -216,7 +301,6 @@ def parse_lrc_bilingual(lines: List[str]) -> Tuple[List[Tuple[int, str, int, str
             continue
         lyric_entries.append((idx, ts, body))
 
-    # Group consecutive entries with identical timestamp lists as bilingual pairs
     pairs = []
     ts_seq = []
     i = 0
@@ -228,7 +312,6 @@ def parse_lrc_bilingual(lines: List[str]) -> Tuple[List[Tuple[int, str, int, str
             ts_seq.append(",".join(ts1))
             i += 2
         else:
-            # Could be Chinese-only LRC or misaligned bilingual LRC
             ts_seq.append(",".join(ts1))
             pairs.append((idx1, "", idx1, body1))
             i += 1
@@ -261,27 +344,13 @@ def detect_mode(lines: List[str], requested: str) -> str:
     return "lrc" if ts_hits >= 2 else "bilingual"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Deterministic mechanical quality checker for jp-lyrics-idol output."
-    )
-    parser.add_argument("target", help="Path to translated lyrics file (.txt or .lrc)")
-    parser.add_argument("--source", help="Optional original Japanese lyrics file for 1:1 & timestamp verification")
-    parser.add_argument("--mode", choices=["auto", "bilingual", "lrc"], default="auto", help="Check mode")
-    parser.add_argument("--ratio", type=float, default=1.35, help="Max ZH/JP char ratio before prose-bloat warning")
-    parser.add_argument("--allow", nargs="*", default=[], help="Extra allowed kana tokens in Chinese lines")
-    parser.add_argument("--strict", action="store_true", help="Treat warnings as errors (exit code 1)")
-    args = parser.parse_args()
-
-    target_path = Path(args.target)
-    if not target_path.exists():
-        print(f"[ERROR] Target file not found: {target_path}", file=sys.stderr)
-        return 1
-
-    target_lines = target_path.read_text(encoding="utf-8").splitlines()
-    mode = detect_mode(target_lines, args.mode)
-    whitelist = set(DEFAULT_KANA_WHITELIST) | set(args.allow)
-
+def run_check(
+    target_lines: List[str],
+    mode: str,
+    whitelist: set,
+    ratio: float,
+    src_lines: Optional[List[str]] = None,
+) -> Tuple[List[Tuple[int, str, int, str]], List[str], List[str]]:
     errors: List[str] = []
     warns: List[str] = []
 
@@ -293,15 +362,8 @@ def main() -> int:
         out_ts_seq = []
         errors.extend(parse_errs)
 
-    # Compare against --source if provided
-    if args.source:
-        src_path = Path(args.source)
-        if not src_path.exists():
-            print(f"[ERROR] Source file not found: {src_path}", file=sys.stderr)
-            return 1
-        src_lines = src_path.read_text(encoding="utf-8").splitlines()
+    if src_lines is not None:
         src_bodies, src_ts_seq = extract_source_lines(src_lines, mode)
-
         if mode == "lrc":
             if out_ts_seq != src_ts_seq:
                 errors.append(
@@ -323,32 +385,103 @@ def main() -> int:
                             f"第 {pair[0]} 行（第 {idx} 组）日文原行被改动：\n  原文: {src_jp}\n  译稿: {pair[1]}"
                         )
 
-    # Per-pair content checks
     for jp_ln, jp_text, zh_ln, zh_text in pairs:
         ref = f"第 {zh_ln} 行"
 
-        # If JP is empty (e.g. Chinese-only LRC), only run kana check
         kana_hits = check_kana_residue(zh_text, whitelist)
         if kana_hits:
             errors.append(f"{ref}: 中文行疑似残留假名 {kana_hits} -> {zh_text}")
 
         if jp_text:
-            # Check parentheses rules
-            check_parentheses(jp_text, zh_text, ref, errors, warns)
+            check_parentheses(jp_text, zh_text, ref, errors)
+            check_symbols(jp_text, zh_text, ref, errors, warns)
 
-            # Check length ratio (prose-bloat warning)
             jp_len = effective_char_len(jp_text)
             zh_len = effective_char_len(zh_text)
-            # Only trigger when JP has meaningful length (>= 4) and ZH exceeds threshold & adds > 3 chars
-            if jp_len >= 4 and zh_len > jp_len * args.ratio and (zh_len - jp_len) > 3:
+            if jp_len >= 4 and zh_len > jp_len * ratio and (zh_len - jp_len) > 3:
                 ratio_val = zh_len / jp_len
                 warns.append(
-                    f"{ref}: 散文化预警（中文 {zh_len} 字 / 日文 {jp_len} 字 = {ratio_val:.2f}x > {args.ratio:.2f}x）\n"
+                    f"{ref}: 散文化预警（中文 {zh_len} 字 / 日文 {jp_len} 字 = {ratio_val:.2f}x > {ratio:.2f}x）\n"
                     f"  JP: {jp_text}\n  ZH: {zh_text}"
                 )
 
-    # Print summary
-    print(f"=== jp-lyrics-idol check_lyrics ({mode} mode, {len(pairs)} pairs) ===")
+    return pairs, errors, warns
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic quality checker & symbol aligner for jp-lyrics-idol output."
+    )
+    parser.add_argument("target", help="Path to translated lyrics file (.txt or .lrc)")
+    parser.add_argument("--source", help="Optional original Japanese lyrics file for 1:1 & timestamp verification")
+    parser.add_argument("--mode", choices=["auto", "bilingual", "lrc"], default="auto", help="Check mode")
+    parser.add_argument("--ratio", type=float, default=1.35, help="Max ZH/JP char ratio before prose-bloat warning")
+    parser.add_argument("--allow", nargs="*", default=[], help="Extra allowed kana tokens in Chinese lines")
+    parser.add_argument("--fix-symbols", action="store_true", help="Auto-align Chinese symbols to match Japanese lines, then re-check")
+    parser.add_argument("--in-place", action="store_true", help="Write --fix-symbols result back to target file")
+    parser.add_argument("--out", help="Write --fix-symbols result to a new file path")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as errors (exit code 1)")
+    args = parser.parse_args()
+
+    target_path = Path(args.target)
+    if not target_path.exists():
+        print(f"[ERROR] Target file not found: {target_path}", file=sys.stderr)
+        return 1
+
+    target_lines = target_path.read_text(encoding="utf-8").splitlines()
+    mode = detect_mode(target_lines, args.mode)
+    whitelist = set(DEFAULT_KANA_WHITELIST) | set(args.allow)
+
+    src_lines = None
+    if args.source:
+        src_path = Path(args.source)
+        if not src_path.exists():
+            print(f"[ERROR] Source file not found: {src_path}", file=sys.stderr)
+            return 1
+        src_lines = src_path.read_text(encoding="utf-8").splitlines()
+
+    # Optional auto-fix pass before final full check
+    if args.fix_symbols:
+        if mode == "lrc":
+            pairs, _, _ = parse_lrc_bilingual(target_lines)
+        else:
+            pairs, _ = parse_bilingual_blocks(target_lines)
+
+        fix_logs = []
+        updated_lines = list(target_lines)
+        for jp_ln, jp_text, zh_ln, zh_text in pairs:
+            if not jp_text:
+                continue
+            fixed_body, changes = fix_zh_symbols(jp_text, zh_text)
+            if changes:
+                orig_raw = updated_lines[zh_ln - 1]
+                if mode == "lrc":
+                    ts, _ = strip_lrc_timestamps(orig_raw)
+                    ts_prefix = "".join(f"[{t}]" for t in ts)
+                    updated_lines[zh_ln - 1] = f"{ts_prefix}{fixed_body}"
+                else:
+                    updated_lines[zh_ln - 1] = fixed_body
+                fix_logs.append(f"  - 第 {zh_ln} 行: {'; '.join(changes)} -> {fixed_body}")
+
+        print(f"=== SYMBOL AUTO-FIX ({len(fix_logs)} lines updated) ===")
+        for log in fix_logs:
+            print(log)
+
+        if args.in_place:
+            target_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+            print(f"Written fixed output in-place to: {target_path}")
+        elif args.out:
+            out_path = Path(args.out)
+            out_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+            print(f"Written fixed output to: {out_path}")
+
+        target_lines = updated_lines
+        print()
+
+    # Final full quality check pass
+    pairs, errors, warns = run_check(target_lines, mode, whitelist, args.ratio, src_lines)
+
+    print(f"=== jp-lyrics-idol FINAL CHECK ({mode} mode, {len(pairs)} pairs) ===")
     if errors:
         print(f"\n[ERRORS: {len(errors)}]")
         for e in errors:

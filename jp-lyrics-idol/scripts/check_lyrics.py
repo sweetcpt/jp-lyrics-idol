@@ -11,7 +11,10 @@ Checks:
 5. Symbol alignment between Japanese and Chinese lines:
    - Decorative/mood symbols (♡ ♥ ☆ ★ ♪ ♫) must be preserved.
    - Quote styles (「」 / 『』) and structural parentheses style (（） vs ()) should match JP.
-   - Trailing punctuation / combo marks (!, ！, ?, ？, !?, ！？, !!, ！！, …, ..., 〜, ~) should match JP.
+   - Trailing punctuation / combo marks (!, ！, ?, ？, !?, ！？, !!, ！！, 〜) should match JP.
+     Ellipsis variants (…, ……, ..., 、、、, ,,,) are treated as equivalent, and 〜 / ~ / ～ are treated as equivalent.
+     An ellipsis that exists only on the Chinese side is a WARN and is never auto-deleted.
+     Use --no-punct-check to skip this check (e.g. after cross-line reordering).
 6. Prose-bloat warning when Chinese line length exceeds 1.35x Japanese line length.
 
 Optional auto-fix:
@@ -45,7 +48,10 @@ INLINE_RUBY_RE = re.compile(r"([\u4E00-\u9FFF])[（(][\u3040-\u30FFa-zA-Z]+[）)
 # Decorative symbols that must stay consistent between JP and ZH
 DECOR_SYMBOLS = ("♡", "♥", "☆", "★", "♪", "♫")
 TRAILING_PUNCT_RE = re.compile(r"([!！?？…\.。〜~♡♥☆★♪♫]+)$")
-TRAILING_STRONG_PUNCT_RE = re.compile(r"([!！?？…\.〜~]+)$")
+ELLIPSIS_ALT = r"(?:…+|‥+|\.{2,}|。{2,}|、{2,}|，{2,}|,{2,}|・{2,})"
+TRAILING_STRONG_PUNCT_RE = re.compile(r"((?:[!！?？〜~～]|" + ELLIPSIS_ALT + r")+)$")
+ELLIPSIS_RE = re.compile(ELLIPSIS_ALT)
+WAVE_RE = re.compile(r"[〜~～]")
 
 # Japanese parenthetical sarcasm / twist remarks that MUST be translated
 JP_TWIST_REMARKS = {
@@ -152,7 +158,19 @@ def extract_trailing_strong_punct(text: str) -> str:
     return m.group(1) if m else ""
 
 
-def check_symbols(jp_text: str, zh_text: str, line_ref: str, errors: List[str], warns: List[str]) -> None:
+def normalize_end(run: str) -> str:
+    """Normalize equivalent trailing marks: all ellipsis variants -> '…', all wave dashes -> '〜'."""
+    run = ELLIPSIS_RE.sub("…", run)
+    run = WAVE_RE.sub("〜", run)
+    return re.sub(r"…+", "…", run)
+
+
+def render_end_for_zh(run: str) -> str:
+    """Render a Japanese trailing run in Chinese convention (ellipsis -> ……, other marks unchanged)."""
+    return ELLIPSIS_RE.sub("……", run)
+
+
+def check_symbols(jp_text: str, zh_text: str, line_ref: str, errors: List[str], warns: List[str], punct_check: bool = True) -> None:
     # 1. Decorative symbols (♡ ♥ ☆ ★ ♪ ♫)
     jp_decor = Counter(ch for ch in jp_text if ch in DECOR_SYMBOLS)
     zh_decor = Counter(ch for ch in zh_text if ch in DECOR_SYMBOLS)
@@ -173,10 +191,16 @@ def check_symbols(jp_text: str, zh_text: str, line_ref: str, errors: List[str], 
     # 3. Trailing strong punctuation / combo marks (!, ！, ?, ？, !?, ！？, ..., …, ~, 〜)
     jp_end = extract_trailing_strong_punct(jp_text)
     zh_end = extract_trailing_strong_punct(zh_text)
-    if jp_end != zh_end:
-        errors.append(
-            f"{line_ref}: 句末符号未与原文对齐（原文「{jp_end or '无'}」vs 中文「{zh_end or '无'}」）-> {zh_text}"
-        )
+    jp_n, zh_n = normalize_end(jp_end), normalize_end(zh_end)
+    if punct_check and jp_n != zh_n:
+        if not jp_n and zh_n == "…":
+            warns.append(
+                f"{line_ref}: 中文行句末多出省略号「{zh_end}」，原文无（可能是有意保留悬念，不自动删除）-> {zh_text}"
+            )
+        else:
+            errors.append(
+                f"{line_ref}: 句末符号未与原文对齐（原文「{jp_end or '无'}」vs 中文「{zh_end or '无'}」）-> {zh_text}"
+            )
 
     # 4. Parentheses full-width vs half-width check (excluding inline ruby)
     jp_no_ruby = INLINE_RUBY_RE.sub(r"\1", jp_text)
@@ -191,7 +215,7 @@ def check_symbols(jp_text: str, zh_text: str, line_ref: str, errors: List[str], 
             )
 
 
-def fix_zh_symbols(jp_text: str, zh_text: str) -> Tuple[str, List[str]]:
+def fix_zh_symbols(jp_text: str, zh_text: str, punct_check: bool = True) -> Tuple[str, List[str]]:
     """Deterministically align Chinese line symbols to match its paired Japanese line."""
     changes = []
     fixed = zh_text
@@ -227,14 +251,17 @@ def fix_zh_symbols(jp_text: str, zh_text: str) -> Tuple[str, List[str]]:
     # 3. Align trailing strong punctuation (!, ！, ?, ？, !?, ！？, …, ..., 〜, ~)
     jp_end = extract_trailing_strong_punct(jp_text)
     zh_end = extract_trailing_strong_punct(fixed)
-    if jp_end != zh_end:
+    jp_n, zh_n = normalize_end(jp_end), normalize_end(zh_end)
+    # An ellipsis that exists only on the Chinese side is never auto-deleted (see check_symbols WARN).
+    if punct_check and jp_n != zh_n and not (not jp_n and zh_n == "…"):
         # Preserve trailing closing quote / decorative symbols while replacing trailing strong punct
         m_tail = re.search(r"([」』”\"）)♡♥☆★♪♫ ]*)$", fixed)
         tail = m_tail.group(1) if m_tail else ""
         head = fixed[: len(fixed) - len(tail)] if tail else fixed
         head_stripped = TRAILING_STRONG_PUNCT_RE.sub("", head)
-        fixed = head_stripped + jp_end + tail
-        changes.append(f"句末符号 「{zh_end or '无'}」 -> 「{jp_end or '无'}」")
+        new_end = render_end_for_zh(jp_end)
+        fixed = head_stripped + new_end + tail
+        changes.append(f"句末符号 「{zh_end or '无'}」 -> 「{new_end or '无'}」")
 
     # 4. Append missing trailing decorative symbols (♡ ♥ ☆ ★ ♪ ♫)
     for sym in DECOR_SYMBOLS:
@@ -350,6 +377,7 @@ def run_check(
     whitelist: set,
     ratio: float,
     src_lines: Optional[List[str]] = None,
+    punct_check: bool = True,
 ) -> Tuple[List[Tuple[int, str, int, str]], List[str], List[str]]:
     errors: List[str] = []
     warns: List[str] = []
@@ -394,7 +422,7 @@ def run_check(
 
         if jp_text:
             check_parentheses(jp_text, zh_text, ref, errors)
-            check_symbols(jp_text, zh_text, ref, errors, warns)
+            check_symbols(jp_text, zh_text, ref, errors, warns, punct_check)
 
             jp_len = effective_char_len(jp_text)
             zh_len = effective_char_len(zh_text)
@@ -421,6 +449,7 @@ def main() -> int:
     parser.add_argument("--in-place", action="store_true", help="Write --fix-symbols result back to target file")
     parser.add_argument("--out", help="Write --fix-symbols result to a new file path")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as errors (exit code 1)")
+    parser.add_argument("--no-punct-check", action="store_true", help="Skip trailing-punctuation alignment (e.g. after cross-line reordering)")
     args = parser.parse_args()
 
     target_path = Path(args.target)
@@ -452,7 +481,7 @@ def main() -> int:
         for jp_ln, jp_text, zh_ln, zh_text in pairs:
             if not jp_text:
                 continue
-            fixed_body, changes = fix_zh_symbols(jp_text, zh_text)
+            fixed_body, changes = fix_zh_symbols(jp_text, zh_text, not args.no_punct_check)
             if changes:
                 orig_raw = updated_lines[zh_ln - 1]
                 if mode == "lrc":
@@ -479,7 +508,7 @@ def main() -> int:
         print()
 
     # Final full quality check pass
-    pairs, errors, warns = run_check(target_lines, mode, whitelist, args.ratio, src_lines)
+    pairs, errors, warns = run_check(target_lines, mode, whitelist, args.ratio, src_lines, not args.no_punct_check)
 
     print(f"=== jp-lyrics-idol FINAL CHECK ({mode} mode, {len(pairs)} pairs) ===")
     if errors:

@@ -11,7 +11,7 @@ description: >-
   non-Japanese lyrics, prose/article translation, audio transcription, or adding
   furigana/romaji.
 metadata:
-  version: "0.9.0"
+  version: "0.9.1"
 ---
 
 # Japanese Idol Lyrics Translator (`jp-lyrics-idol`)
@@ -48,7 +48,7 @@ metadata:
   1. `references/pitfalls.md`：仅在审校用户已有译文或遇高难争议句时按需查阅，日常新译不预读（高频红线已集成在第二节刹车表）。
   2. `scripts/check_lyrics.py`：**严禁读取（read/analyze）该脚本源码！**日常粘贴短歌词不建临时文件、不跑脚本（靠末尾回核自检符号与字检）；仅当输入为 `.lrc` 文件、超 80 行长稿、要求导出文件，或歌词含大量装饰符/引号需自动符号纠正时，直接一行命令执行：`python3 scripts/check_lyrics.py <output> [--source <input>] --fix-symbols --in-place` 通过全部 ERROR 检查。
 
-## 一、四段式高质量交付格式（用户拍板后执行）
+## 一、四段式高质量交付格式（方向确认后执行）
 
 1. **代码块上方①——`【定调与难句】`（严限 3 行电报体）**：
    - **语域与口吻锚点**：写死用户确认的语域档位与具体说话人设（如“大白话青春口语，禁用书面压缩词”或“微诗意抒情，保留留白质感”），锁死全曲风格。

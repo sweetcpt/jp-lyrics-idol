@@ -1,6 +1,6 @@
 # jp-lyrics-idol
 
-日本偶像（地下偶像、地上偶像）及 J-pop 歌词日译中 Agent Skill（`v0.9.6`），遵循 [Agent Skills](https://agentskills.io/) 开放规范：**元数据管触发、正文管流程、细节与脚本外置按需加载**。
+日本偶像（地下偶像、地上偶像）及 J-pop 歌词日译中 Agent Skill（`v0.9.7`），遵循 [Agent Skills](https://agentskills.io/) 开放规范：**元数据管触发、正文管流程、细节与脚本外置按需加载**。
 
 ## 核心能力
 
